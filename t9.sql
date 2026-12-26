@@ -1,3 +1,5 @@
+SET search_path = public;
+
 DROP VIEW     IF EXISTS v_playlist_content CASCADE;
 DROP TABLE    IF EXISTS playlist_tracks, playlists, users, tracks, albums, artists CASCADE;
 DROP FUNCTION IF EXISTS ensure_link_entities(text,text,text,text,text,int,bigint);

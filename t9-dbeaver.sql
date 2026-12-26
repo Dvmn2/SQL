@@ -1,0 +1,593 @@
+-- =====================================================================
+-- t9: представление v_playlist_content с INSTEAD OF-триггерами.
+-- Запуск в DBeaver: открыть SQL-скрипт (Ctrl+O), подключиться к БД
+-- и выполнить как СКРИПТ: Alt+X (не Ctrl+Enter!).
+-- Сообщения RAISE NOTICE и ошибки тестов смотреть в панели Output:
+-- Ctrl+Shift+O.
+-- Скрипт можно запускать повторно: объекты пересоздаются.
+-- =====================================================================
+
+SET search_path = public;
+
+DROP VIEW     IF EXISTS v_playlist_content CASCADE;
+DROP TABLE    IF EXISTS playlist_tracks, playlists, users, tracks, albums, artists CASCADE;
+DROP FUNCTION IF EXISTS trg_v_playlist_content_ins();
+DROP FUNCTION IF EXISTS trg_v_playlist_content_upd();
+DROP FUNCTION IF EXISTS trg_v_playlist_content_del();
+DROP FUNCTION IF EXISTS ensure_link_entities(text,text,text,text,text,int,bigint);
+DROP FUNCTION IF EXISTS find_link_ids(text,text,text,text,text);
+
+CREATE TABLE artists (
+    artist_id   int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name        text NOT NULL UNIQUE,
+    header_url  text,
+    description text
+);
+
+CREATE TABLE albums (
+    album_id     int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    artist_id    int  NOT NULL REFERENCES artists(artist_id) ON DELETE CASCADE,
+    title        text NOT NULL,
+    cover_url    text,
+    label        text,
+    release_date date,
+    UNIQUE (artist_id, title)
+);
+
+CREATE TABLE tracks (
+    track_id    int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    album_id    int  NOT NULL REFERENCES albums(album_id) ON DELETE CASCADE,
+    title       text NOT NULL,
+    file_url    text,
+    lyrics_url  text,
+    plays       bigint NOT NULL DEFAULT 0 CHECK (plays >= 0),
+    duration    int CHECK (duration > 0),
+    composer    text,
+    lyricist    text,
+    disc        int,
+    UNIQUE (album_id, title)
+);
+
+CREATE TABLE users (
+    user_id    int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    username   text NOT NULL UNIQUE,
+    avatar_url text
+);
+
+CREATE TABLE playlists (
+    playlist_id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    user_id     int  NOT NULL REFERENCES users(user_id) ON DELETE CASCADE,
+    title       text NOT NULL,
+    cover_url   text,
+    UNIQUE (user_id, title)
+);
+
+CREATE TABLE playlist_tracks (
+    playlist_id int NOT NULL REFERENCES playlists(playlist_id) ON DELETE CASCADE,
+    track_id    int NOT NULL REFERENCES tracks(track_id)       ON DELETE CASCADE,
+    position    int NOT NULL CHECK (position > 0),
+    added_at    timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (playlist_id, track_id)
+);
+
+CREATE VIEW v_playlist_content AS
+SELECT  u.username  AS username,
+        p.title     AS playlist_title,
+        ar.name     AS artist_name,
+        al.title    AS album_title,
+        t.title     AS track_title,
+        t.duration  AS duration,
+        t.plays     AS plays,
+        pt.position AS position,
+        pt.added_at AS added_at
+FROM    playlist_tracks pt
+JOIN    playlists p  ON p.playlist_id = pt.playlist_id
+JOIN    users     u  ON u.user_id     = p.user_id
+JOIN    tracks    t  ON t.track_id    = pt.track_id
+JOIN    albums    al ON al.album_id   = t.album_id
+JOIN    artists   ar ON ar.artist_id  = al.artist_id;
+
+-- Находит или создаёт все сущности и возвращает id плейлиста и трека.
+CREATE FUNCTION ensure_link_entities(
+    p_username text, p_playlist text,
+    p_artist   text, p_album    text, p_track text,
+    p_duration int,  p_plays    bigint,
+    OUT o_playlist_id int, OUT o_track_id int)
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+    v_user_id   int;
+    v_artist_id int;
+    v_album_id  int;
+BEGIN
+    INSERT INTO users(username) VALUES (p_username)
+    ON CONFLICT (username) DO UPDATE SET username = EXCLUDED.username
+    RETURNING user_id INTO v_user_id;
+
+    INSERT INTO playlists(user_id, title) VALUES (v_user_id, p_playlist)
+    ON CONFLICT (user_id, title) DO UPDATE SET title = EXCLUDED.title
+    RETURNING playlist_id INTO o_playlist_id;
+
+    INSERT INTO artists(name) VALUES (p_artist)
+    ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name
+    RETURNING artist_id INTO v_artist_id;
+
+    INSERT INTO albums(artist_id, title) VALUES (v_artist_id, p_album)
+    ON CONFLICT (artist_id, title) DO UPDATE SET title = EXCLUDED.title
+    RETURNING album_id INTO v_album_id;
+
+    INSERT INTO tracks(album_id, title, duration, plays)
+    VALUES (v_album_id, p_track, p_duration, COALESCE(p_plays, 0))
+    ON CONFLICT (album_id, title) DO UPDATE SET title = EXCLUDED.title
+    RETURNING track_id INTO o_track_id;
+END;
+$$;
+
+-- Ищет id плейлиста и трека по именам (NULL, если не найдены).
+CREATE FUNCTION find_link_ids(
+    p_username text, p_playlist text,
+    p_artist   text, p_album    text, p_track text,
+    OUT o_playlist_id int, OUT o_track_id int)
+LANGUAGE sql STABLE
+SET search_path = public
+AS $$
+    SELECT
+        (SELECT p.playlist_id
+         FROM playlists p JOIN users u ON u.user_id = p.user_id
+         WHERE u.username = p_username AND p.title = p_playlist),
+        (SELECT t.track_id
+         FROM tracks t
+         JOIN albums  al ON al.album_id  = t.album_id
+         JOIN artists ar ON ar.artist_id = al.artist_id
+         WHERE ar.name = p_artist AND al.title = p_album AND t.title = p_track);
+$$;
+
+-- INSERT через представление: создаёт недостающие сущности и связь.
+CREATE FUNCTION trg_v_playlist_content_ins() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+    v_pl int;
+    v_tr int;
+BEGIN
+    SELECT o_playlist_id, o_track_id INTO v_pl, v_tr
+    FROM ensure_link_entities(NEW.username, NEW.playlist_title,
+                              NEW.artist_name, NEW.album_title, NEW.track_title,
+                              NEW.duration, NEW.plays);
+
+    INSERT INTO playlist_tracks(playlist_id, track_id, position, added_at)
+    VALUES (v_pl, v_tr,
+            COALESCE(NEW.position,
+                     (SELECT COALESCE(MAX(position), 0) + 1
+                      FROM playlist_tracks WHERE playlist_id = v_pl)),
+            COALESCE(NEW.added_at, now()));
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER v_playlist_content_ins
+INSTEAD OF INSERT ON v_playlist_content
+FOR EACH ROW EXECUTE FUNCTION trg_v_playlist_content_ins();
+
+-- UPDATE через представление: обновляет связь (в том числе её плейлист/трек).
+CREATE FUNCTION trg_v_playlist_content_upd() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+    v_old_pl int;
+    v_old_tr int;
+    v_new_pl int;
+    v_new_tr int;
+BEGIN
+    SELECT o_playlist_id, o_track_id INTO v_old_pl, v_old_tr
+    FROM find_link_ids(OLD.username, OLD.playlist_title,
+                       OLD.artist_name, OLD.album_title, OLD.track_title);
+
+    SELECT o_playlist_id, o_track_id INTO v_new_pl, v_new_tr
+    FROM ensure_link_entities(NEW.username, NEW.playlist_title,
+                              NEW.artist_name, NEW.album_title, NEW.track_title,
+                              NEW.duration, NEW.plays);
+
+    UPDATE playlist_tracks
+    SET playlist_id = v_new_pl,
+        track_id    = v_new_tr,
+        position    = COALESCE(NEW.position, position),
+        added_at    = COALESCE(NEW.added_at, added_at)
+    WHERE playlist_id = v_old_pl AND track_id = v_old_tr;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Связь плейлист-трек для обновления не найдена';
+    END IF;
+
+    -- duration и plays относятся к треку: меняются во всех плейлистах с ним.
+    IF NEW.duration IS DISTINCT FROM OLD.duration THEN
+        UPDATE tracks SET duration = NEW.duration WHERE track_id = v_new_tr;
+    END IF;
+    IF NEW.plays IS DISTINCT FROM OLD.plays THEN
+        UPDATE tracks SET plays = NEW.plays WHERE track_id = v_new_tr;
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+CREATE TRIGGER v_playlist_content_upd
+INSTEAD OF UPDATE ON v_playlist_content
+FOR EACH ROW EXECUTE FUNCTION trg_v_playlist_content_upd();
+
+-- DELETE через представление: удаляет только связь.
+CREATE FUNCTION trg_v_playlist_content_del() RETURNS trigger
+LANGUAGE plpgsql
+SET search_path = public
+AS $$
+DECLARE
+    v_pl int;
+    v_tr int;
+BEGIN
+    SELECT o_playlist_id, o_track_id INTO v_pl, v_tr
+    FROM find_link_ids(OLD.username, OLD.playlist_title,
+                       OLD.artist_name, OLD.album_title, OLD.track_title);
+
+    DELETE FROM playlist_tracks WHERE playlist_id = v_pl AND track_id = v_tr;
+    RETURN OLD;
+END;
+$$;
+
+CREATE TRIGGER v_playlist_content_del
+INSTEAD OF DELETE ON v_playlist_content
+FOR EACH ROW EXECUTE FUNCTION trg_v_playlist_content_del();
+
+INSERT INTO artists(name, header_url, description) VALUES
+ ('Gojira',         'https://download/gojira_cap.png',          'Taking their name from the original Japanese pronunciation of Godzilla.'),
+ ('Ill Nino',       'https://download/Ill_nino_cap.png',        'ILL NIñO are an American Latin Metal sextet.'),
+ ('Dry Kill Logic', 'https://download/dry_kill_logic_cover.png', NULL);
+
+INSERT INTO albums(artist_id, title, cover_url, label, release_date)
+SELECT a.artist_id, v.title, v.cover, v.label, v.d::date
+FROM (VALUES
+ ('Gojira','From Mars To Sirius','https://download/gojira_from_mars_to_sirius_cover.png','Listenable Records','2005-09-27'),
+ ('Gojira','Magma','https://download/gojira_magma_cover.png','Roadrunner Records','2016-06-17'),
+ ('Ill Nino','Revolution','https://download/ill_nino_revolution_cover.png','The All Blacks B.V.','2001-09-10'),
+ ('Dry Kill Logic','The Darker Side of Nonsense','https://download/dry_kill_logic_the_darker_side_of_nonsense.ogg','The All Blacks B.V.','2001-06-18')
+) AS v(artist, title, cover, label, d)
+JOIN artists a ON a.name = v.artist;
+
+INSERT INTO tracks(album_id, title, file_url, lyrics_url, plays, duration, composer, lyricist, disc)
+SELECT al.album_id, v.title, v.f, v.l, v.plays, v.dur, v.comp, v.lyr, v.disc
+FROM (VALUES
+ ('Gojira','From Mars To Sirius','Flying Whales','https://download/gojira_flying_whales.ogg','https://download/gojira_flying_whales_text.text',88505769,464,'Gojira','Gojira',0),
+ ('Gojira','From Mars To Sirius','From Mars','https://download/gojira_from_mars.ogg','https://download/gojira_from_mars_text.text',7845137,144,'Joseph Duplantier','Gojira',0),
+ ('Gojira','From Mars To Sirius','To Sirius','https://download/gojira_to_sirius.ogg','https://download/gojira_to_sirius_text.text',8907709,337,'Gojira','Gojira',1),
+ ('Gojira','Magma','The Cell','https://download/gojira_the_cell.ogg','https://download/gojira_the_cell_text.text',26873855,197,'Gojira','Gojira',0),
+ ('Ill Nino','Revolution','Revolution','https://download/ill_nino_revolution.ogg','https://download/ill_nino_revolution_text.text',1691554,210,'Cristian Machado','Cristian Machado',0),
+ ('Dry Kill Logic','The Darker Side of Nonsense','Track 13','https://download/dry_kill_logic_track_13.ogg','https://download/dry_kill_logic_track_13_text.text',2063482,162,'Cilff Rigano','Cilff Rigano',0)
+) AS v(artist, album, title, f, l, plays, dur, comp, lyr, disc)
+JOIN artists a  ON a.name = v.artist
+JOIN albums  al ON al.artist_id = a.artist_id AND al.title = v.album;
+
+INSERT INTO users(username, avatar_url) VALUES
+ ('u1','https://download/u1_ava.png'),
+ ('u2','https://download/u2_ava.png'),
+ ('u3','https://download/u3_ava.png');
+
+INSERT INTO playlists(user_id, title, cover_url)
+SELECT u.user_id, v.title, v.cover
+FROM (VALUES
+ ('u1','p1','https://download/u1_p1_cover.png'),
+ ('u2','p2','https://download/u2_p2_cover.png'),
+ ('u3','p1','https://download/u3_p1.ogg')
+) AS v(username, title, cover)
+JOIN users u ON u.username = v.username;
+
+INSERT INTO playlist_tracks(playlist_id, track_id, position)
+SELECT p.playlist_id, t.track_id, v.pos
+FROM (VALUES
+ ('u1','p1','Gojira','From Mars To Sirius','From Mars',1),
+ ('u1','p1','Gojira','From Mars To Sirius','To Sirius',2),
+ ('u2','p2','Gojira','From Mars To Sirius','To Sirius',1),
+ ('u2','p2','Gojira','Magma','The Cell',2),
+ ('u3','p1','Dry Kill Logic','The Darker Side of Nonsense','Track 13',1)
+) AS v(username, playlist, artist, album, track, pos)
+CROSS JOIN LATERAL find_link_ids(v.username, v.playlist, v.artist, v.album, v.track) AS f
+JOIN playlists p ON p.playlist_id = f.o_playlist_id
+JOIN tracks    t ON t.track_id    = f.o_track_id;
+
+-- Дополнительные данные
+INSERT INTO artists(name, header_url, description) VALUES
+ ('Lamb of God', 'https://download/lamb_of_god_cap.png', 'American groove metal band from Richmond, Virginia.'),
+ ('Mastodon',    'https://download/mastodon_cap.png',    'American progressive metal band from Atlanta, Georgia.'),
+ ('Sepultura',   'https://download/sepultura_cap.png',   'Brazilian heavy metal band formed in Belo Horizonte.'),
+ ('Opeth',       'https://download/opeth_cap.png',       'Swedish progressive death metal band from Stockholm.'),
+ ('Trivium',     'https://download/trivium_cap.png',     NULL);
+
+INSERT INTO albums(artist_id, title, cover_url, label, release_date)
+SELECT a.artist_id, v.title,
+       'https://download/' || lower(replace(v.title, ' ', '_')) || '_cover.png',
+       v.label, v.d::date
+FROM (VALUES
+ ('Lamb of God','Ashes of the Wake',  'Epic Records',       '2004-08-31'),
+ ('Lamb of God','Sacrament',          'Epic Records',       '2006-08-22'),
+ ('Mastodon',   'Leviathan',          'Relapse Records',    '2004-08-31'),
+ ('Mastodon',   'Crack the Skye',     'Reprise Records',    '2009-03-24'),
+ ('Sepultura',  'Chaos A.D.',         'Roadrunner Records', '1993-10-26'),
+ ('Sepultura',  'Roots',              'Roadrunner Records', '1996-02-20'),
+ ('Opeth',      'Blackwater Park',    'Music for Nations',  '2001-03-12'),
+ ('Opeth',      'Ghost Reveries',     'Roadrunner Records', '2005-08-30'),
+ ('Trivium',    'Ascendancy',         'Roadrunner Records', '2005-03-15'),
+ ('Trivium',    'Shogun',             'Roadrunner Records', '2008-09-30')
+) AS v(artist, title, label, d)
+JOIN artists a ON a.name = v.artist;
+
+INSERT INTO tracks(album_id, title, file_url, lyrics_url, plays, duration, composer, lyricist, disc)
+SELECT al.album_id, v.title,
+       'https://download/' || lower(replace(v.title, ' ', '_')) || '.ogg',
+       'https://download/' || lower(replace(v.title, ' ', '_')) || '_text.text',
+       v.plays, v.dur, v.artist, v.artist, v.disc
+FROM (VALUES
+ ('Lamb of God','Ashes of the Wake','Laid to Rest',                            45210334, 241, 0),
+ ('Lamb of God','Ashes of the Wake','Hourglass',                               18340221, 251, 0),
+ ('Lamb of God','Ashes of the Wake','Now You''ve Got Something to Die For',    22130876, 197, 0),
+ ('Lamb of God','Ashes of the Wake','Blood of the Scribe',                      9120554, 267, 0),
+ ('Lamb of God','Sacrament','Walk with Me in Hell',                            31900412, 303, 0),
+ ('Lamb of God','Sacrament','Redneck',                                         52480991, 214, 0),
+ ('Lamb of God','Sacrament','Descending',                                       7650230, 233, 0),
+ ('Lamb of God','Sacrament','Pathetic',                                        11002345, 236, 0),
+ ('Mastodon','Leviathan','Blood and Thunder',                                  38760120, 228, 0),
+ ('Mastodon','Leviathan','Iron Tusk',                                          21450876, 207, 0),
+ ('Mastodon','Leviathan','Seabeast',                                            8934120, 252, 0),
+ ('Mastodon','Leviathan','Aqua Dementia',                                       5412987, 308, 0),
+ ('Mastodon','Crack the Skye','Oblivion',                                      27980443, 330, 0),
+ ('Mastodon','Crack the Skye','Divinations',                                   10320778, 214, 0),
+ ('Mastodon','Crack the Skye','The Czar',                                      19876510, 628, 1),
+ ('Mastodon','Crack the Skye','Crack the Skye',                                12345670, 400, 1),
+ ('Sepultura','Chaos A.D.','Refuse/Resist',                                    41230987, 200, 0),
+ ('Sepultura','Chaos A.D.','Territory',                                        24560312, 284, 0),
+ ('Sepultura','Chaos A.D.','Slave New World',                                  13420765, 175, 0),
+ ('Sepultura','Chaos A.D.','Amen',                                              9870654, 253, 0),
+ ('Sepultura','Roots','Roots Bloody Roots',                                    63450221, 215, 0),
+ ('Sepultura','Roots','Attitude',                                              15670233, 258, 0),
+ ('Sepultura','Roots','Cut-Throat',                                             8120456, 164, 0),
+ ('Sepultura','Roots','Ratamahatta',                                           17650338, 270, 0),
+ ('Opeth','Blackwater Park','The Leper Affinity',                              14560772, 619, 0),
+ ('Opeth','Blackwater Park','Bleak',                                           16780334, 556, 0),
+ ('Opeth','Blackwater Park','Harvest',                                         29870556, 366, 0),
+ ('Opeth','Blackwater Park','The Drapery Falls',                               25430871, 653, 1),
+ ('Opeth','Ghost Reveries','Ghost of Perdition',                               23120445, 626, 0),
+ ('Opeth','Ghost Reveries','The Baying of the Hounds',                         11230667, 647, 0),
+ ('Opeth','Ghost Reveries','Beneath the Mire',                                  6540998, 479, 0),
+ ('Opeth','Ghost Reveries','Atonement',                                         7890123, 387, 1),
+ ('Trivium','Ascendancy','Pull Harder on the Strings of Your Martyr',         14320889, 214, 0),
+ ('Trivium','Ascendancy','Dying in Your Arms',                                 20450112, 270, 0),
+ ('Trivium','Ascendancy','Rain',                                               12780443, 288, 0),
+ ('Trivium','Ascendancy','A Gunshot to the Head of Trepidation',               30120665, 253, 0),
+ ('Trivium','Shogun','Kirisute Gomen',                                          9340221, 286, 0),
+ ('Trivium','Shogun','Down from the Sky',                                      13560998, 341, 0),
+ ('Trivium','Shogun','Into the Mouth of Hell We March',                         8760334, 255, 0),
+ ('Trivium','Shogun','Torn Between Scylla and Charybdis',                       5230776, 287, 1)
+) AS v(artist, album, title, plays, dur, disc)
+JOIN artists a  ON a.name = v.artist
+JOIN albums  al ON al.artist_id = a.artist_id AND al.title = v.album;
+
+INSERT INTO users(username, avatar_url) VALUES
+ ('u5','https://download/u5_ava.png'),
+ ('u6','https://download/u6_ava.png'),
+ ('u7','https://download/u7_ava.png'),
+ ('u8','https://download/u8_ava.png'),
+ ('u9','https://download/u9_ava.png');
+
+INSERT INTO playlists(user_id, title, cover_url)
+SELECT u.user_id, v.title, v.cover
+FROM (VALUES
+ ('u5','Gym',        'https://download/u5_gym_cover.png'),
+ ('u5','Chill',      'https://download/u5_chill_cover.png'),
+ ('u6','Road Trip',  'https://download/u6_road_trip_cover.png'),
+ ('u6','Classics',   'https://download/u6_classics_cover.png'),
+ ('u7','Gym',        'https://download/u7_gym_cover.png'),
+ ('u8','Focus',      'https://download/u8_focus_cover.png'),
+ ('u9','Favorites',  'https://download/u9_favorites_cover.png'),
+ ('u9','Late Night', 'https://download/u9_late_night_cover.png')
+) AS v(username, title, cover)
+JOIN users u ON u.username = v.username;
+
+INSERT INTO playlist_tracks(playlist_id, track_id, position)
+SELECT p.playlist_id, t.track_id, v.pos
+FROM (VALUES
+ ('u5','Gym','Laid to Rest',1), ('u5','Gym','Blood and Thunder',2),
+ ('u5','Gym','Refuse/Resist',3), ('u5','Gym','Roots Bloody Roots',4),
+ ('u5','Gym','Pull Harder on the Strings of Your Martyr',5), ('u5','Gym','Walk with Me in Hell',6),
+ ('u5','Chill','Harvest',1), ('u5','Chill','Oblivion',2),
+ ('u5','Chill','The Drapery Falls',3), ('u5','Chill','Crack the Skye',4),
+ ('u6','Road Trip','Iron Tusk',1), ('u6','Road Trip','Redneck',2),
+ ('u6','Road Trip','Territory',3), ('u6','Road Trip','Ghost of Perdition',4),
+ ('u6','Road Trip','Dying in Your Arms',5), ('u6','Road Trip','Kirisute Gomen',6),
+ ('u6','Classics','Slave New World',1), ('u6','Classics','Hourglass',2),
+ ('u6','Classics','Seabeast',3), ('u6','Classics','Attitude',4),
+ ('u7','Gym','Into the Mouth of Hell We March',1), ('u7','Gym','Descending',2),
+ ('u7','Gym','Cut-Throat',3), ('u7','Gym','Beneath the Mire',4), ('u7','Gym','Blood of the Scribe',5),
+ ('u8','Focus','Bleak',1), ('u8','Focus','The Leper Affinity',2),
+ ('u8','Focus','Divinations',3), ('u8','Focus','Rain',4), ('u8','Focus','Atonement',5),
+ ('u9','Favorites','The Czar',1), ('u9','Favorites','Amen',2),
+ ('u9','Favorites','Down from the Sky',3), ('u9','Favorites','Pathetic',4),
+ ('u9','Favorites','The Baying of the Hounds',5),
+ ('u9','Late Night','Aqua Dementia',1), ('u9','Late Night','Ratamahatta',2),
+ ('u9','Late Night','Now You''ve Got Something to Die For',3),
+ ('u9','Late Night','Torn Between Scylla and Charybdis',4),
+ ('u9','Late Night','A Gunshot to the Head of Trepidation',5)
+) AS v(username, playlist, track, pos)
+JOIN users     u ON u.username = v.username
+JOIN playlists p ON p.user_id = u.user_id AND p.title = v.playlist
+JOIN tracks    t ON t.title = v.track;
+
+SELECT * FROM v_playlist_content ORDER BY username, playlist_title, position;
+
+-- Тест 0: 45 строк, id-столбцов нет
+DO $$
+BEGIN
+    ASSERT (SELECT count(*) FROM v_playlist_content) = 45, 'T0: ожидалось 45 строк';
+    ASSERT NOT EXISTS (SELECT 1 FROM information_schema.columns
+                       WHERE table_name = 'v_playlist_content' AND column_name LIKE '%\_id'),
+           'T0: в представлении не должно быть id';
+    RAISE NOTICE 'T0 OK';
+END $$;
+
+-- Тест 1: INSERT создаёт все новые сущности и связь
+DO $$
+DECLARE n_u int; n_p int; n_ar int; n_al int; n_t int; n_l int;
+BEGIN
+    SELECT count(*) INTO n_u  FROM users;
+    SELECT count(*) INTO n_p  FROM playlists;
+    SELECT count(*) INTO n_ar FROM artists;
+    SELECT count(*) INTO n_al FROM albums;
+    SELECT count(*) INTO n_t  FROM tracks;
+    SELECT count(*) INTO n_l  FROM playlist_tracks;
+
+    INSERT INTO v_playlist_content(username, playlist_title, artist_name, album_title, track_title, duration)
+    VALUES ('u4', 'p9', 'Meshuggah', 'Destroy Erase Improve', 'Future Breed Machine', 440);
+
+    ASSERT (SELECT count(*) FROM users)           = n_u  + 1, 'T1: пользователь не создан';
+    ASSERT (SELECT count(*) FROM playlists)       = n_p  + 1, 'T1: плейлист не создан';
+    ASSERT (SELECT count(*) FROM artists)         = n_ar + 1, 'T1: исполнитель не создан';
+    ASSERT (SELECT count(*) FROM albums)          = n_al + 1, 'T1: альбом не создан';
+    ASSERT (SELECT count(*) FROM tracks)          = n_t  + 1, 'T1: трек не создан';
+    ASSERT (SELECT count(*) FROM playlist_tracks) = n_l  + 1, 'T1: связь не создана';
+    ASSERT (SELECT position FROM v_playlist_content
+            WHERE username='u4' AND track_title='Future Breed Machine') = 1, 'T1: position';
+    ASSERT (SELECT duration FROM v_playlist_content
+            WHERE username='u4' AND track_title='Future Breed Machine') = 440, 'T1: duration';
+    RAISE NOTICE 'T1 OK';
+END $$;
+
+-- Тест 2: все сущности уже есть — добавляется только связь
+DO $$
+DECLARE n_u int; n_p int; n_ar int; n_al int; n_t int; n_l int;
+BEGIN
+    SELECT count(*) INTO n_u  FROM users;
+    SELECT count(*) INTO n_p  FROM playlists;
+    SELECT count(*) INTO n_ar FROM artists;
+    SELECT count(*) INTO n_al FROM albums;
+    SELECT count(*) INTO n_t  FROM tracks;
+    SELECT count(*) INTO n_l  FROM playlist_tracks;
+
+    INSERT INTO v_playlist_content(username, playlist_title, artist_name, album_title, track_title)
+    VALUES ('u1', 'p1', 'Gojira', 'From Mars To Sirius', 'Flying Whales');
+
+    ASSERT (SELECT count(*) FROM users)           = n_u,  'T2: users изменилась';
+    ASSERT (SELECT count(*) FROM playlists)       = n_p,  'T2: playlists изменилась';
+    ASSERT (SELECT count(*) FROM artists)         = n_ar, 'T2: artists изменилась';
+    ASSERT (SELECT count(*) FROM albums)          = n_al, 'T2: albums изменилась';
+    ASSERT (SELECT count(*) FROM tracks)          = n_t,  'T2: tracks изменилась';
+    ASSERT (SELECT count(*) FROM playlist_tracks) = n_l + 1, 'T2: связь не добавлена';
+    ASSERT (SELECT position FROM v_playlist_content
+            WHERE username='u1' AND playlist_title='p1' AND track_title='Flying Whales') = 3,
+           'T2: position должен быть 3';
+    ASSERT (SELECT plays FROM v_playlist_content
+            WHERE username='u1' AND track_title='Flying Whales') = 88505769, 'T2: данные трека испорчены';
+    RAISE NOTICE 'T2 OK';
+END $$;
+
+-- Тест 3: одинаковое имя плейлиста у разных пользователей
+DO $$
+BEGIN
+    ASSERT (SELECT count(*) FROM playlists WHERE title = 'p1') = 2, 'T3: p1 должен быть у u1 и u3';
+    INSERT INTO v_playlist_content(username, playlist_title, artist_name, album_title, track_title)
+    VALUES ('u3', 'p1', 'Ill Nino', 'Revolution', 'Revolution');
+    ASSERT (SELECT count(*) FROM playlists WHERE title = 'p1') = 2, 'T3: создан лишний плейлист';
+    ASSERT (SELECT count(*) FROM v_playlist_content WHERE username='u3' AND playlist_title='p1') = 2,
+           'T3: у u3/p1 должно быть 2 трека';
+    RAISE NOTICE 'T3 OK';
+END $$;
+
+-- Тест 4: повторная связь отклоняется
+DO $$
+DECLARE failed boolean := false;
+BEGIN
+    BEGIN
+        INSERT INTO v_playlist_content(username, playlist_title, artist_name, album_title, track_title)
+        VALUES ('u1', 'p1', 'Gojira', 'From Mars To Sirius', 'From Mars');
+    EXCEPTION WHEN unique_violation THEN
+        failed := true;
+    END;
+    ASSERT failed, 'T4: дубликат связи должен отклоняться';
+    RAISE NOTICE 'T4 OK';
+END $$;
+
+-- Тест 5: UPDATE атрибутов связи
+DO $$
+DECLARE n_l int;
+BEGIN
+    SELECT count(*) INTO n_l FROM playlist_tracks;
+
+    UPDATE v_playlist_content
+    SET position = 10, added_at = '2024-01-01 12:00:00+00'
+    WHERE username = 'u2' AND playlist_title = 'p2' AND track_title = 'The Cell';
+
+    ASSERT (SELECT count(*) FROM playlist_tracks) = n_l, 'T5: число связей изменилось';
+    ASSERT (SELECT position FROM v_playlist_content
+            WHERE username='u2' AND track_title='The Cell') = 10, 'T5: position не обновлён';
+    ASSERT (SELECT added_at FROM v_playlist_content
+            WHERE username='u2' AND track_title='The Cell') = '2024-01-01 12:00:00+00', 'T5: added_at';
+    ASSERT (SELECT position FROM v_playlist_content
+            WHERE username='u2' AND track_title='To Sirius') = 1, 'T5: затронута чужая связь';
+    RAISE NOTICE 'T5 OK';
+END $$;
+
+-- Тест 6: UPDATE ссылки на другой трек
+DO $$
+DECLARE n_l int; n_t int;
+BEGIN
+    SELECT count(*) INTO n_l FROM playlist_tracks;
+    SELECT count(*) INTO n_t FROM tracks;
+
+    UPDATE v_playlist_content
+    SET artist_name = 'Gojira', album_title = 'Magma', track_title = 'The Cell'
+    WHERE username = 'u1' AND playlist_title = 'p1' AND track_title = 'From Mars';
+
+    ASSERT (SELECT count(*) FROM playlist_tracks) = n_l, 'T6: число связей изменилось';
+    ASSERT (SELECT count(*) FROM tracks)          = n_t, 'T6: появился лишний трек';
+    ASSERT NOT EXISTS (SELECT 1 FROM v_playlist_content
+                       WHERE username='u1' AND playlist_title='p1' AND track_title='From Mars'),
+           'T6: старая связь осталась';
+    ASSERT EXISTS (SELECT 1 FROM v_playlist_content
+                   WHERE username='u1' AND playlist_title='p1' AND track_title='The Cell'),
+           'T6: новая связь не появилась';
+    ASSERT EXISTS (SELECT 1 FROM tracks WHERE title = 'From Mars'), 'T6: трек From Mars удалён';
+    RAISE NOTICE 'T6 OK';
+END $$;
+
+-- Тест 7: DELETE удаляет только связь
+DO $$
+DECLARE n_l int; n_u int; n_p int; n_ar int; n_al int; n_t int;
+BEGIN
+    SELECT count(*) INTO n_l  FROM playlist_tracks;
+    SELECT count(*) INTO n_u  FROM users;
+    SELECT count(*) INTO n_p  FROM playlists;
+    SELECT count(*) INTO n_ar FROM artists;
+    SELECT count(*) INTO n_al FROM albums;
+    SELECT count(*) INTO n_t  FROM tracks;
+
+    DELETE FROM v_playlist_content
+    WHERE username = 'u4' AND playlist_title = 'p9' AND track_title = 'Future Breed Machine';
+
+    ASSERT (SELECT count(*) FROM playlist_tracks) = n_l - 1, 'T7: связь не удалена';
+    ASSERT NOT EXISTS (SELECT 1 FROM v_playlist_content WHERE username = 'u4'), 'T7: строка осталась';
+    ASSERT (SELECT count(*) FROM users)     = n_u,  'T7: удалён пользователь';
+    ASSERT (SELECT count(*) FROM playlists) = n_p,  'T7: удалён плейлист';
+    ASSERT (SELECT count(*) FROM artists)   = n_ar, 'T7: удалён исполнитель';
+    ASSERT (SELECT count(*) FROM albums)    = n_al, 'T7: удалён альбом';
+    ASSERT (SELECT count(*) FROM tracks)    = n_t,  'T7: удалён трек';
+    RAISE NOTICE 'T7 OK';
+END $$;
+
+-- Тест 8: массовое DELETE
+DO $$
+BEGIN
+    DELETE FROM v_playlist_content WHERE username = 'u2' AND playlist_title = 'p2';
+    ASSERT NOT EXISTS (SELECT 1 FROM v_playlist_content WHERE username = 'u2'), 'T8: связи u2 не удалены';
+    ASSERT EXISTS (SELECT 1 FROM playlists p JOIN users u USING (user_id)
+                   WHERE u.username = 'u2' AND p.title = 'p2'), 'T8: плейлист удалён';
+    RAISE NOTICE 'T8 OK';
+END $$;
+
+SELECT * FROM v_playlist_content ORDER BY username, playlist_title, position;

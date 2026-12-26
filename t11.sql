@@ -4,7 +4,70 @@
    Только SQL: значения между запросами передаются через серверные
    настройки сессии set_config()/current_setting(), без мета-команд psql. */
 
+-- Подготовка базовых таблиц и данных, если скрипт запускается отдельно
+CREATE SCHEMA IF NOT EXISTS music;
 SET search_path = music, public;
+
+CREATE TABLE IF NOT EXISTS artists (
+    artist_id   int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    name        text NOT NULL UNIQUE,
+    header_url  text,
+    description text
+);
+
+CREATE TABLE IF NOT EXISTS albums (
+    album_id     int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    artist_id    int  NOT NULL REFERENCES artists(artist_id) ON DELETE CASCADE,
+    title        text NOT NULL,
+    cover_url    text,
+    label        text,
+    release_date date,
+    UNIQUE (artist_id, title)
+);
+
+CREATE TABLE IF NOT EXISTS tracks (
+    track_id    int GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    album_id    int  NOT NULL REFERENCES albums(album_id) ON DELETE CASCADE,
+    title       text NOT NULL,
+    file_url    text,
+    lyrics_url  text,
+    plays       bigint NOT NULL DEFAULT 0 CHECK (plays >= 0),
+    duration    int CHECK (duration > 0),
+    composer    text,
+    lyricist    text,
+    disc        int,
+    UNIQUE (album_id, title)
+);
+
+INSERT INTO artists(name) VALUES
+ ('Gojira'), ('Opeth'), ('Lamb of God'),
+ ('Mastodon'), ('Sepultura'), ('Trivium')
+ON CONFLICT (name) DO NOTHING;
+
+INSERT INTO albums(artist_id, title)
+SELECT a.artist_id, v.title
+FROM (VALUES
+ ('Lamb of God', 'Ashes of the Wake'),
+ ('Lamb of God', 'Sacrament')
+) AS v(artist, title)
+JOIN artists a ON a.name = v.artist
+ON CONFLICT (artist_id, title) DO NOTHING;
+
+INSERT INTO tracks(album_id, title, plays, duration)
+SELECT al.album_id, v.title, v.plays, v.dur
+FROM (VALUES
+ ('Ashes of the Wake', 'Laid to Rest',                         45210334, 241),
+ ('Ashes of the Wake', 'Hourglass',                            18340221, 251),
+ ('Ashes of the Wake', 'Now You''ve Got Something to Die For', 22130876, 197),
+ ('Ashes of the Wake', 'Blood of the Scribe',                   9120554, 267),
+ ('Sacrament',         'Walk with Me in Hell',                 31900412, 303),
+ ('Sacrament',         'Redneck',                              52480991, 214),
+ ('Sacrament',         'Descending',                            7650230, 233),
+ ('Sacrament',         'Pathetic',                             11002345, 236)
+) AS v(album, title, plays, dur)
+JOIN albums  al ON al.title = v.album
+JOIN artists a  ON a.artist_id = al.artist_id AND a.name = 'Lamb of God'
+ON CONFLICT (album_id, title) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS royalty_budget (
     period text PRIMARY KEY,
